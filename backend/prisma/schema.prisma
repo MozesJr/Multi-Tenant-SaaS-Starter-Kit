@@ -1,0 +1,225 @@
+// ─────────────────────────────────────────
+// Prisma Schema — Multi-tenant SaaS Starter
+// Strategy: Row-based multi-tenancy (tenant_id column)
+// ─────────────────────────────────────────
+
+generator client {
+    provider = "prisma-client-js"
+}
+
+datasource db {
+    provider = "postgresql"
+    url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────
+
+enum GlobalRole {
+    SUPERADMIN // platform-level — bisa akses semua tenant
+    USER // regular user, role-nya ditentukan per-tenant
+}
+
+enum TenantRole {
+    ADMIN
+    MEMBER
+}
+
+enum TenantStatus {
+    ACTIVE
+    SUSPENDED
+    TRIAL
+}
+
+enum InviteStatus {
+    PENDING
+    ACCEPTED
+    EXPIRED
+    REVOKED
+}
+
+// ─────────────────────────────────────────
+// User
+// ─────────────────────────────────────────
+
+model User {
+    id                String     @id @default(uuid())
+    email             String     @unique
+    password_hash     String
+    full_name         String
+    avatar_url        String?
+    global_role       GlobalRole @default(USER)
+    is_active         Boolean    @default(true)
+    email_verified_at DateTime?
+
+    created_at DateTime @default(now())
+    updated_at DateTime @updatedAt
+
+    // Relations
+    tenant_members        TenantMember[]
+    refresh_tokens        RefreshToken[]
+    password_reset_tokens PasswordResetToken[]
+    sent_invites          TenantMember[]       @relation("InvitedBy")
+
+    @@map("users")
+}
+
+// ─────────────────────────────────────────
+// Tenant (Organization / Workspace)
+// ─────────────────────────────────────────
+
+model Tenant {
+    id       String       @id @default(uuid())
+    name     String
+    slug     String       @unique
+    status   TenantStatus @default(TRIAL)
+    logo_url String?
+
+    created_at DateTime @default(now())
+    updated_at DateTime @updatedAt
+
+    // Relations
+    members TenantMember[]
+    roles   Role[]
+
+    @@index([slug])
+    @@map("tenants")
+}
+
+// ─────────────────────────────────────────
+// Role — custom roles per tenant (configurable)
+// ─────────────────────────────────────────
+
+model Role {
+    id        String @id @default(uuid())
+    tenant_id String
+    name      String // e.g. "Finance Manager", "Editor"
+    slug      String // e.g. "finance-manager"
+
+    created_at DateTime @default(now())
+    updated_at DateTime @updatedAt
+
+    // Relations
+    tenant         Tenant           @relation(fields: [tenant_id], references: [id], onDelete: Cascade)
+    tenant_members TenantMember[]
+    permissions    RolePermission[]
+
+    @@unique([tenant_id, slug])
+    @@index([tenant_id])
+    @@map("roles")
+}
+
+// ─────────────────────────────────────────
+// Permission — global permission catalog
+// ─────────────────────────────────────────
+
+model Permission {
+    id          String  @id @default(uuid())
+    slug        String  @unique // e.g. "invoices:read", "tenants:manage"
+    description String?
+    group       String // e.g. "invoices", "tenants", "users" — for UI grouping
+
+    created_at DateTime @default(now())
+
+    // Relations
+    roles RolePermission[]
+
+    @@index([group])
+    @@map("permissions")
+}
+
+// ─────────────────────────────────────────
+// RolePermission — pivot Role <-> Permission
+// ─────────────────────────────────────────
+
+model RolePermission {
+    role_id       String
+    permission_id String
+
+    assigned_at DateTime @default(now())
+
+    // Relations
+    role       Role       @relation(fields: [role_id], references: [id], onDelete: Cascade)
+    permission Permission @relation(fields: [permission_id], references: [id], onDelete: Cascade)
+
+    @@id([role_id, permission_id])
+    @@index([permission_id])
+    @@map("role_permissions")
+}
+
+// ─────────────────────────────────────────
+// TenantMember — pivot User <-> Tenant with role
+// ─────────────────────────────────────────
+
+model TenantMember {
+    id        String     @id @default(uuid())
+    tenant_id String
+    user_id   String
+    role      TenantRole @default(MEMBER) // base RBAC role
+
+    custom_role_id String? // optional reference to custom Role
+
+    invite_status InviteStatus @default(ACCEPTED)
+    invited_by_id String?
+    invited_at    DateTime?
+    joined_at     DateTime?    @default(now())
+
+    created_at DateTime @default(now())
+    updated_at DateTime @updatedAt
+
+    // Relations
+    tenant      Tenant @relation(fields: [tenant_id], references: [id], onDelete: Cascade)
+    user        User   @relation(fields: [user_id], references: [id], onDelete: Cascade)
+    custom_role Role?  @relation(fields: [custom_role_id], references: [id], onDelete: SetNull)
+    invited_by  User?  @relation("InvitedBy", fields: [invited_by_id], references: [id], onDelete: SetNull)
+
+    @@unique([tenant_id, user_id])
+    @@index([tenant_id])
+    @@index([user_id])
+    @@index([custom_role_id])
+    @@map("tenant_members")
+}
+
+// ─────────────────────────────────────────
+// RefreshToken — for JWT refresh flow
+// ─────────────────────────────────────────
+
+model RefreshToken {
+    id         String    @id @default(uuid())
+    user_id    String
+    token_hash String    @unique
+    expires_at DateTime
+    revoked_at DateTime?
+    user_agent String?
+    ip_address String?
+
+    created_at DateTime @default(now())
+
+    // Relations
+    user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+    @@index([user_id])
+    @@index([expires_at])
+    @@map("refresh_tokens")
+}
+
+// ─────────────────────────────────────────
+// PasswordResetToken
+// ─────────────────────────────────────────
+
+model PasswordResetToken {
+    id         String    @id @default(uuid())
+    user_id    String
+    token_hash String    @unique
+    expires_at DateTime
+    used_at    DateTime?
+
+    created_at DateTime @default(now())
+
+    // Relations
+    user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+    @@index([user_id])
+    @@map("password_reset_tokens")
+}
